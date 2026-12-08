@@ -57,14 +57,19 @@ String statusJson() {
         char buf[160];
         snprintf(buf, sizeof(buf),
                  "\"valid\":true,\"temp\":%.1f,\"feels\":%.1f,\"wind\":%.1f,"
-                 "\"humidity\":%d,\"pressure\":%.0f,\"code\":%d,\"state\":\"%s\","
-                 "\"tmin\":%.1f,\"tmax\":%.1f",
+                 "\"humidity\":%d,\"pressure\":%.0f,\"code\":%d,\"state\":\"%s\"",
                  (double)curState->weather.temp, (double)curState->weather.feels,
                  (double)curState->weather.wind, curState->weather.humidity,
                  (double)curState->weather.pressure, curState->weather.code,
-                 wmoName(curState->weather.code),
-                 (double)curState->weather.tmin, (double)curState->weather.tmax);
+                 wmoName(curState->weather.code));
         j += buf;
+        if (const net::Day* today = curState->forecastDay(0)) {
+            snprintf(buf, sizeof(buf), ",\"tmin\":%.1f,\"tmax\":%.1f",
+                     (double)today->tmin, (double)today->tmax);
+            j += buf;
+        } else {
+            j += ",\"tmin\":null,\"tmax\":null";
+        }
     } else {
         j += "\"valid\":false";
     }
@@ -99,8 +104,9 @@ String forecastJson() {
     for (int i = 0; i < 3; ++i) {
         if (i) j += ",";
         j += "{";
-        if (curState && curState->days[i].valid) {
-            const net::Day& d = curState->days[i];
+        const net::Day* day = curState ? curState->forecastDay(i) : nullptr;
+        if (day) {
+            const net::Day& d = *day;
             char buf[128];
             snprintf(buf, sizeof(buf),
                      "\"valid\":true,\"wday\":%d,\"day\":%d,\"month\":%d,"
