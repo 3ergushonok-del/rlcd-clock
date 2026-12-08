@@ -2,7 +2,7 @@
 //
 // Работает в режиме «проснулся — обновился — уснул»:
 //   * таймер просыпания раз в SLEEP_INTERVAL_S (3 часа)
-//   * кнопки BOOT/KEY будят плату и дают 2 минуты на взаимодействие
+//   * кнопки BOOT/KEY будят плату и дают 3 минуты на взаимодействие
 //
 // Время: SNTP + PCF85063. Погода: met.no. Датчики: SHTC3, ADC батареи.
 // Управление:
@@ -60,6 +60,7 @@ bool     stayAwake    = false;
 bool     wakeByButton = false;
 
 bool     sleepEnabled   = true;   // управляется сервером через POST /sleep
+bool     networkRequested = false;
 bool     refreshNow     = false;  // запрос обновления погоды извне
 bool     servicesUp     = false;
 
@@ -72,17 +73,19 @@ char ipBuf[20] = "-";
 // Простые POD-структуры: их можно держать в RTC-памяти, которая не теряется
 // при глубоком сне и не требует инициализации при загрузке.
 
-constexpr uint32_t PERSIST_MAGIC = 0xC10C4B12;
+constexpr uint32_t PERSIST_MAGIC = 0xC10C4B13;
+constexpr time_t MIN_VALID_TIME = 1700000000;
 
 struct PersistWeather {
     bool  valid;
-    float temp, feels, wind, tmin, tmax, pressure;
+    float temp, feels, wind, pressure;
     int   humidity;
     int   code;
 };
 
 struct PersistDay {
     bool  valid;
+    int32_t localDay;
     int   wday, mday, mon;
     float tmax, tmin;
     int   code;
@@ -90,7 +93,7 @@ struct PersistDay {
 
 struct Persist {
     uint32_t       magic;
-    int32_t        weatherAt;
+    int64_t        weatherAt;
     PersistWeather w;
     PersistDay     d[3];
 };
@@ -102,14 +105,13 @@ void savePersist() {
     persist.w.temp     = state.weather.temp;
     persist.w.feels    = state.weather.feels;
     persist.w.wind     = state.weather.wind;
-    persist.w.tmin     = state.weather.tmin;
-    persist.w.tmax     = state.weather.tmax;
     persist.w.pressure = state.weather.pressure;
     persist.w.humidity = state.weather.humidity;
     persist.w.code     = state.weather.code;
 
     for (int i = 0; i < 3; ++i) {
         persist.d[i].valid = state.days[i].valid;
+        persist.d[i].localDay = state.days[i].localDay;
         persist.d[i].wday  = state.days[i].wday;
         persist.d[i].mday  = state.days[i].mday;
         persist.d[i].mon   = state.days[i].mon;
@@ -118,7 +120,7 @@ void savePersist() {
         persist.d[i].code  = state.days[i].code;
     }
 
-    persist.weatherAt = (int32_t)weatherAt;
+    persist.weatherAt = weatherAt;
     persist.magic     = PERSIST_MAGIC;
 }
 
@@ -129,14 +131,13 @@ void loadPersist() {
     state.weather.temp     = persist.w.temp;
     state.weather.feels    = persist.w.feels;
     state.weather.wind     = persist.w.wind;
-    state.weather.tmin     = persist.w.tmin;
-    state.weather.tmax     = persist.w.tmax;
     state.weather.pressure = persist.w.pressure;
     state.weather.humidity = persist.w.humidity;
     state.weather.code     = persist.w.code;
 
     for (int i = 0; i < 3; ++i) {
         state.days[i].valid = persist.d[i].valid;
+        state.days[i].localDay = persist.d[i].localDay;
         state.days[i].wday  = persist.d[i].wday;
         state.days[i].mday  = persist.d[i].mday;
         state.days[i].mon   = persist.d[i].mon;
@@ -221,7 +222,7 @@ void logNow(const char* tag) {
 
 void saveRtcFromSystem() {
     const time_t now = time(nullptr);
-    if (now < 1700000000) return;
+    if (now < MIN_VALID_TIME) return;
     struct tm t = {};
     localTm(now, &t);
     hw::rtcWrite(t);
@@ -276,13 +277,7 @@ void draw() {
         if (showStatus) {
             ui::renderStatus(state, ipBuf, (millis() - bootMs) / 1000);
         } else {
-            char stamp[26] = "";
-            if (weatherAt > 1700000000) {
-                struct tm t = {};
-                localTm(weatherAt, &t);
-                snprintf(stamp, sizeof(stamp), "обновлено %02d:%02d", t.tm_hour, t.tm_min);
-            }
-            ui::renderForecast(state, stamp);
+            ui::renderForecast(state);
         }
         panel::flush(gfx::fb, invert);
         needFullFrame = true;   // при возврате на погоду кадр уже не тот
@@ -314,16 +309,21 @@ void drawBoot(const char* title, const char* subtitle) {
 
 void updateTime() {
     const time_t now = time(nullptr);
-    const bool ok = now > 1700000000;
+    const bool ok = now >= MIN_VALID_TIME;
+    const int32_t localDay = (now + TZ_OFFSET_SEC) / 86400;
+    const int32_t weatherAgeMinutes = ok && weatherAt >= MIN_VALID_TIME && now >= weatherAt
+        ? (now - weatherAt) / 60 : -1;
 
     struct tm t = {};
     localTm(now, &t);
 
-    if (state.timeValid != ok) dirty = true;
+    if (state.timeValid != ok || state.localDay != localDay ||
+        state.weatherAgeMinutes != weatherAgeMinutes) dirty = true;
     state.timeValid = ok;
+    state.localDay = localDay;
+    state.weatherAgeMinutes = weatherAgeMinutes;
     state.hour   = t.tm_hour;
     state.minute = t.tm_min;
-    if (state.wday != t.tm_wday || state.mday != t.tm_mday || state.mon != t.tm_mon) dirty = true;
     state.wday = t.tm_wday;
     state.mday = t.tm_mday;
     state.mon  = t.tm_mon;
@@ -345,20 +345,35 @@ void readSensors() {
     state.batPct = pct;
 }
 
-void refreshWeather() {
-    if (!net::wifiConnected()) {
-        state.wifiOk = net::wifiConnect(15000);
-        net::ipString(ipBuf, sizeof(ipBuf));
-    }
-    state.wifiOk = net::wifiConnected();
+bool connectWifi(uint32_t timeoutMs) {
+    state.wifiOk = net::wifiConnect(timeoutMs);
+    lastWifiTry = millis();
+    net::ipString(ipBuf, sizeof(ipBuf));
     state.rssi = net::rssi();
+    return state.wifiOk;
+}
+
+bool syncClock(uint32_t timeoutMs) {
+    state.timeSynced = net::timeSync(timeoutMs);
+    lastNtp = millis();
+    if (state.timeSynced) saveRtcFromSystem();
+    return state.timeSynced;
+}
+
+void refreshWeather() {
+    networkRequested = true;
+    if ((!state.wifiOk || !net::wifiConnected()) && !connectWifi(15000)) {
+        lastWeather = millis();
+        return;
+    }
 
     // Одна повторная попытка: первый TLS-хендшейк иногда отваливается по таймауту.
     for (int attempt = 0; attempt < 2; ++attempt) {
         net::Weather w;
         if (net::weatherFetch(&w, state.days, 3)) {
             state.weather = w;
-            weatherAt = time(nullptr);
+            const time_t receivedAt = time(nullptr);
+            weatherAt = receivedAt >= MIN_VALID_TIME ? receivedAt : 0;
             savePersist();
             dirty = true;
             Serial.printf("[weather] %.1f C, code %d, wind %.1f, hum %d, %.0f hPa\n",
@@ -374,7 +389,7 @@ void refreshWeather() {
             return;
         }
         Serial.printf("[weather] попытка %d не удалась\n", attempt + 1);
-        delay(1500);
+        if (attempt == 0) delay(1500);
     }
     lastWeather = millis();
 }
@@ -398,7 +413,7 @@ void ensureServices() {
     h.sleepEnabled = []() { return sleepEnabled; };
     h.partialTest = []() {
         needFullFrame = false;
-        forceMask = 0x3F;
+        forceMask = (1u << ui::regionCount()) - 1;
         dirty = true;
         Serial.println("[test] частичная перерисовка всех зон (запрос по HTTP)");
     };
@@ -425,7 +440,7 @@ void dumpFb() {
 // обновления выровнены по сетке времени.
 uint32_t secondsUntilNextWake() {
     const time_t now = time(nullptr);
-    if (now < 1700000000) return SLEEP_INTERVAL_S;   // время неизвестно — просто интервал
+    if (now < MIN_VALID_TIME) return SLEEP_INTERVAL_S;   // время неизвестно — просто интервал
 
     const long local  = (long)now + TZ_OFFSET_SEC;
     const long sod    = local % 86400;
@@ -507,7 +522,6 @@ void setup() {
     invert = prefs.getBool("invert", false);
     sleepEnabled = prefs.getBool("sleep", true);
 
-    net::begin();
     hw::begin();
 
     // Время: RTC — единственный источник сразу после пробуждения.
@@ -518,7 +532,7 @@ void setup() {
         Serial.printf("[rtc] raw %02x %02x %02x %02x %02x %02x %02x\n",
                       raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6]);
         rtcEpoch = epochFromLocalTm(rtc);
-        if (rtcEpoch < 1700000000) rtcEpoch = 0;
+        if (rtcEpoch < MIN_VALID_TIME) rtcEpoch = 0;
     }
     if (rtcEpoch > 0) applyEpoch(rtcEpoch);
 
@@ -528,23 +542,21 @@ void setup() {
     dirty = true;
     draw();          // показываем то, что уже знаем, без экранов загрузки
 
-    const bool stale = (weatherAt == 0) ||
-                       (time(nullptr) - (long)weatherAt > SLEEP_INTERVAL_S);
-    const bool needNet = coldBoot || !wakeByButton || stale;
+    const bool stale = state.weatherAgeMinutes < 0 ||
+                       time(nullptr) - weatherAt >= SLEEP_INTERVAL_S ||
+                       !state.forecastDay(0);
+    networkRequested = coldBoot || !wakeByButton || !sleepEnabled || stale;
 
-    if (needNet) {
+    if (networkRequested) {
         if (strlen(WIFI_SSID) == 0) {
             Serial.println("[wifi] SSID не задан (include/secrets.h)");
         } else {
-            state.wifiOk = net::wifiConnect(20000);
-            net::ipString(ipBuf, sizeof(ipBuf));
+            connectWifi(20000);
             Serial.printf("[wifi] %s, ip %s, rssi %d\n",
                           state.wifiOk ? "ok" : "fail", ipBuf, (int)net::rssi());
 
             if (state.wifiOk) {
-                if (net::timeSync(15000)) {
-                    state.timeSynced = true;
-                    saveRtcFromSystem();
+                if (syncClock(15000)) {
                     logNow("ntp");
                 } else {
                     Serial.println("[ntp] не удалось");
@@ -552,7 +564,6 @@ void setup() {
                 refreshWeather();
             }
         }
-        lastNtp = millis();
     } else {
         Serial.println("[net] данные свежие, сеть не нужна");
     }
@@ -622,36 +633,26 @@ void loop() {
         default: break;
     }
 
-    updateTime();
-
-    // Wi-Fi может не подняться с первого раза (роутер отвечает AUTH_FAIL и т.п.).
-    // Пока бодрствуем — периодически пробуем ещё, иначе плата до следующего
-    // пробуждения остаётся без сети.
-    if (!net::wifiConnected() && now - lastWifiTry > WIFI_RETRY_MS) {
-        lastWifiTry = now;
-        Serial.println("[wifi] повторная попытка подключения");
-        state.wifiOk = net::wifiConnect(15000);
+    if (!net::wifiConnected() && state.wifiOk) {
+        state.wifiOk = false;
+        state.rssi = 0;
         net::ipString(ipBuf, sizeof(ipBuf));
-        if (state.wifiOk) {
-            Serial.printf("[wifi] ok, ip %s, rssi %d\n", ipBuf, (int)net::rssi());
-            state.rssi = net::rssi();
+    }
+
+    // При необходимости сети повторяем подключение или подхватываем
+    // автоматическое переподключение Arduino-ESP32.
+    if (networkRequested && !state.wifiOk && WIFI_SSID[0] != '\0' &&
+        (net::wifiConnected() || millis() - lastWifiTry >= WIFI_RETRY_MS)) {
+        Serial.println("[wifi] повторная попытка подключения");
+        if (connectWifi(15000)) {
+            Serial.printf("[wifi] ok, ip %s, rssi %d\n", ipBuf, (int)state.rssi);
             ensureServices();
-            if (!state.timeSynced && net::timeSync(10000)) {
-                state.timeSynced = true;
-                saveRtcFromSystem();
-            }
+            if (!state.timeSynced) syncClock(10000);
             refreshWeather();
             dirty = true;
         }
     }
 
-    // сетевые сервисы: HTTP API, mDNS, OTA
-    if (net::wifiConnected()) {
-        ensureServices();
-        const uint32_t left = awakeUntil > millis() ? (awakeUntil - millis()) / 1000 : 0;
-        services::publish(&state, weatherAt, secondsUntilNextWake(), left);
-        services::loop();
-    }
     if (refreshNow) {
         refreshNow = false;
         Serial.println("[http] запрошено обновление погоды");
@@ -664,17 +665,15 @@ void loop() {
         readSensors();
     }
 
-    if (net::wifiConnected() && now - lastWeather > WEATHER_PERIOD_MS) {
-        refreshWeather();
-    }
-
-    if (!state.timeSynced && net::wifiConnected() && now - lastNtp > NTP_RETRY_MS) {
-        lastNtp = now;
-        if (net::timeSync(8000)) {
-            state.timeSynced = true;
-            saveRtcFromSystem();
+    if (!state.timeSynced && net::wifiConnected() && millis() - lastNtp > NTP_RETRY_MS) {
+        if (syncClock(8000)) {
+            if (state.weather.valid && weatherAt == 0) refreshWeather();
             dirty = true;
         }
+    }
+
+    if (net::wifiConnected() && millis() - lastWeather > WEATHER_PERIOD_MS) {
+        refreshWeather();
     }
 
     if (showStatus && now > statusUntil) {
@@ -716,15 +715,25 @@ void loop() {
         } else if (c == 'p') {
             // самопроверка частичного обновления: перерисовать все зоны полосами
             needFullFrame = false;
-            forceMask = 0x3F;
+            forceMask = (1u << ui::regionCount()) - 1;
             dirty = true;
             Serial.println("[test] частичная перерисовка всех зон");
         }
     }
 
+    updateTime();
+    if (net::wifiConnected()) {
+        ensureServices();
+        const uint32_t currentMs = millis();
+        const uint32_t left = awakeUntil > currentMs ? (awakeUntil - currentMs) / 1000 : 0;
+        services::publish(&state, weatherAt, secondsUntilNextWake(), left);
+        services::loop();
+    }
+
     if (dirty) draw();
 
-    if (!stayAwake && sleepEnabled && !services::holdOn() && millis() > awakeUntil) goToSleep();
+    if (!stayAwake && sleepEnabled && !refreshNow &&
+        !services::holdOn() && millis() > awakeUntil) goToSleep();
 
     delay(40);
 }

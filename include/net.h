@@ -10,8 +10,6 @@ struct Weather {
     float temp      = 0;   // °C
     float feels     = 0;   // °C, wind chill
     float wind      = 0;   // м/с
-    float tmin      = 0;   // °C, сегодня
-    float tmax      = 0;   // °C, сегодня
     float pressure  = 0;   // гПа
     int   humidity  = 0;   // %
     int   code      = -1;  // WMO weather code
@@ -19,6 +17,7 @@ struct Weather {
 
 struct Day {
     bool  valid = false;
+    int32_t localDay = 0;  // номер календарного дня от 1970-01-01
     int   wday  = 0;
     int   mday  = 1;
     int   mon   = 0;
@@ -27,7 +26,6 @@ struct Day {
     int   code  = 3;
 };
 
-void    begin();                       // часовой пояс
 bool    wifiConnect(uint32_t timeoutMs);
 bool    wifiConnected();
 int8_t  rssi();

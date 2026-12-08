@@ -85,18 +85,17 @@ bool numFrom(const char* from, const char* key, float* out) {
 
 namespace net {
 
-void begin() {
-    WiFi.persistent(false);
-    WiFi.mode(WIFI_STA);
-    WiFi.setAutoReconnect(true);
-}
-
 bool wifiConnected() { return WiFi.status() == WL_CONNECTED; }
 
 bool wifiConnect(uint32_t timeoutMs) {
     if (strlen(WIFI_SSID) == 0) return false;
     if (wifiConnected()) return true;
 
+    if (WiFi.getMode() == WIFI_OFF) {
+        WiFi.persistent(false);
+        WiFi.mode(WIFI_STA);
+        WiFi.setAutoReconnect(true);
+    }
     WiFi.begin(WIFI_SSID, WIFI_PASS);
     const uint32_t t0 = millis();
     while (!wifiConnected() && millis() - t0 < timeoutMs) {
@@ -194,7 +193,7 @@ bool weatherFetch(Weather* now, Day* days, int dayCount) {
     int noonDist[8];
     for (int i = 0; i < dayCount && i < 8; ++i) noonDist[i] = 999;
 
-    const long day0 = (long)((time(nullptr) + TZ_OFFSET_SEC) / 86400);
+    const int64_t day0 = (time(nullptr) + TZ_OFFSET_SEC) / 86400;
 
     const char* p = ts;
     while (true) {
@@ -204,10 +203,10 @@ bool weatherFetch(Weather* now, Day* days, int dayCount) {
 
         int Y = 0, M = 0, D = 0, hh = 0, mm = 0;
         if (sscanf(t + 8, "%4d-%2d-%2dT%2d:%2d", &Y, &M, &D, &hh, &mm) == 5) {
-            const long localEpoch =
-                daysFromCivil(Y, M, D) * 86400L + hh * 3600L + mm * 60L + TZ_OFFSET_SEC;
-            const int slot = (int)(localEpoch / 86400L - day0);
-            const int hour = (int)((localEpoch % 86400L) / 3600L);
+            const int64_t localEpoch =
+                daysFromCivil(Y, M, D) * 86400LL + hh * 3600L + mm * 60L + TZ_OFFSET_SEC;
+            const int slot = (int)(localEpoch / 86400 - day0);
+            const int hour = (int)((localEpoch % 86400) / 3600);
 
             if (slot >= 0 && slot < dayCount && slot < 8) {
                 float at = 0;
@@ -238,7 +237,8 @@ bool weatherFetch(Weather* now, Day* days, int dayCount) {
     for (int i = 0; i < dayCount; ++i) {
         if (days[i].tmax > -900.0f) {
             days[i].valid = true;
-            const time_t de = (time_t)((day0 + i) * 86400L + 43200L);
+            days[i].localDay = (int32_t)(day0 + i);
+            const time_t de = (time_t)((day0 + i) * 86400 + 43200);
             struct tm dt = {};
             gmtime_r(&de, &dt);
             days[i].wday = dt.tm_wday;
@@ -246,9 +246,6 @@ bool weatherFetch(Weather* now, Day* days, int dayCount) {
             days[i].mon  = dt.tm_mon;
         }
     }
-
-    w.tmax = days[0].valid ? days[0].tmax : w.temp;
-    w.tmin = days[0].valid ? days[0].tmin : w.temp;
 
     *now = w;
     return true;

@@ -156,15 +156,16 @@ void batteryIcon(int x, int y, int pct, bool valid) {
 // Зоны главного экрана. Частичное обновление панели возможно только полосами
 // на всю высоту, поэтому зоны разнесены по X так, чтобы меняться независимо.
 constexpr Box BOX_DATE    {12, 12, 180, 34};
-constexpr Box BOX_TEMP    {20, 52, 220, 148};
+constexpr Box BOX_TEMP    {MARGIN, 52, 250 - MARGIN, 148};
 constexpr Box BOX_ICON    {250, 48, 110, 130};
 constexpr Box BOX_DETAILS {12, 210, 260, 54};
 constexpr Box BOX_INDOOR  {12, 270, 200, 28};
 constexpr Box BOX_BATTERY {276, 268, 114, 32};
+constexpr Box BOX_WEATHER_AGE {276, 210, 114, 54};
 
 const Box* const BOXES[] = {&BOX_DATE,  &BOX_TEMP,  &BOX_ICON,
-                            &BOX_DETAILS, &BOX_INDOOR, &BOX_BATTERY};
-constexpr int REGIONS = 6;
+                            &BOX_DETAILS, &BOX_INDOOR, &BOX_BATTERY, &BOX_WEATHER_AGE};
+constexpr int REGIONS = sizeof(BOXES) / sizeof(BOXES[0]);
 
 void eraseBox(const Box& b) { gfx::fillRect(b.x, b.y, b.w, b.h, false); }
 
@@ -176,6 +177,7 @@ struct Cache {
     char det1[80];
     char det2[80];
     char indoor[48];
+    char weatherAge[48];
     int  code;
     int  batPct;
     bool batValid;
@@ -186,7 +188,7 @@ Cache cache;
 
 void cacheReset() {
     cache.date[0] = cache.temp[0] = cache.feels[0] = '\0';
-    cache.det1[0] = cache.det2[0] = cache.indoor[0] = '\0';
+    cache.det1[0] = cache.det2[0] = cache.indoor[0] = cache.weatherAge[0] = '\0';
     cache.code = -999;
     cache.batPct = -1;
     cache.batValid = false;
@@ -194,6 +196,26 @@ void cacheReset() {
 }
 
 void copyStr(char* dst, size_t n, const char* src) { snprintf(dst, n, "%s", src); }
+
+void formatWeatherAge(const State& s, char* buf, size_t size) {
+    const int32_t minutes = s.weatherAgeMinutes;
+    if (!s.weather.valid) buf[0] = '\0';
+    else if (minutes < 0) snprintf(buf, size, "возраст: —");
+    else if (minutes == 0) snprintf(buf, size, "только что");
+    else if (minutes < 60) snprintf(buf, size, "%ld мин назад", (long)minutes);
+    else if (minutes < 1440) snprintf(buf, size, "%ld ч назад", (long)(minutes / 60));
+    else snprintf(buf, size, "%ld д назад", (long)(minutes / 1440));
+}
+
+void drawTemperature(const char* temperature) {
+    const int right = BOX_TEMP.x + BOX_TEMP.w - 2;
+    const int left = right - gfx::textWidth(font_temp, temperature);
+    if (left < BOX_TEMP.x) {
+        gfx::text(font_text, TEMP_X, TEMP_BASE, temperature);
+    } else {
+        gfx::text(font_temp, left < TEMP_X ? left : TEMP_X, TEMP_BASE, temperature);
+    }
+}
 
 void screenHeader(const char* title) {
     gfx::text(font_text, MARGIN, HEADER_Y, title);
@@ -235,7 +257,8 @@ uint16_t renderWeather(const State& s, bool full, uint16_t forceMask) {
     }
 
     // --- 0: дата ---
-    snprintf(buf, sizeof(buf), "%s, %d %s", WEEKDAY[s.wday], s.mday, MONTH[s.mon]);
+    if (s.timeValid) snprintf(buf, sizeof(buf), "%s, %d %s", WEEKDAY[s.wday], s.mday, MONTH[s.mon]);
+    else snprintf(buf, sizeof(buf), "дата неизвестна");
     if (full || (forceMask & (1u << 0)) || strcmp(buf, cache.date) != 0) {
         copyStr(cache.date, sizeof(cache.date), buf);
         eraseBox(BOX_DATE);
@@ -255,7 +278,7 @@ uint16_t renderWeather(const State& s, bool full, uint16_t forceMask) {
             copyStr(cache.temp, sizeof(cache.temp), buf);
             copyStr(cache.feels, sizeof(cache.feels), feels);
             eraseBox(BOX_TEMP);
-            gfx::text(font_temp, TEMP_X, TEMP_BASE, buf);
+            drawTemperature(buf);
             gfx::text(font_text, TEMP_X + 4, FEELS_BASE, feels);
             mask |= 1u << 1;
         }
@@ -286,9 +309,13 @@ uint16_t renderWeather(const State& s, bool full, uint16_t forceMask) {
     if (s.weather.valid) {
         snprintf(d1, sizeof(d1), "ветер %.1f м/с · влажн. %d%%",
                  (double)s.weather.wind, s.weather.humidity);
-        snprintf(d2, sizeof(d2), "давл. %d гПа · сегодня %d°…%d°",
-                 (int)lroundf(s.weather.pressure),
-                 (int)lroundf(s.weather.tmin), (int)lroundf(s.weather.tmax));
+        if (const net::Day* today = s.forecastDay(0)) {
+            snprintf(d2, sizeof(d2), "давл. %d гПа · сегодня %d°…%d°",
+                     (int)lroundf(s.weather.pressure),
+                     (int)lroundf(today->tmin), (int)lroundf(today->tmax));
+        } else {
+            snprintf(d2, sizeof(d2), "давл. %d гПа", (int)lroundf(s.weather.pressure));
+        }
     }
     if (full || (forceMask & (1u << 3)) ||
         strcmp(d1, cache.det1) != 0 || strcmp(d2, cache.det2) != 0) {
@@ -325,10 +352,19 @@ uint16_t renderWeather(const State& s, bool full, uint16_t forceMask) {
         mask |= 1u << 5;
     }
 
+    char age[48];
+    formatWeatherAge(s, age, sizeof(age));
+    if (full || (forceMask & (1u << 6)) || strcmp(age, cache.weatherAge) != 0) {
+        copyStr(cache.weatherAge, sizeof(cache.weatherAge), age);
+        eraseBox(BOX_WEATHER_AGE);
+        gfx::textRight(font_small, RIGHT, DET2_Y, age);
+        mask |= 1u << 6;
+    }
+
     return mask;
 }
 
-void renderForecast(const State& s, const char* updatedAt) {
+void renderForecast(const State& s) {
     gfx::clear();
     screenHeader("ПОГОДА НА 3 ДНЯ");
 
@@ -339,11 +375,12 @@ void renderForecast(const State& s, const char* updatedAt) {
     char buf[48];
 
     for (int i = 0; i < 3; ++i) {
-        const net::Day& d = s.days[i];
-        if (!d.valid) {
+        const net::Day* day = s.forecastDay(i);
+        if (!day) {
             gfx::textCentered(font_small, cx[i], DAY_ICON_Y, "нет данных");
             continue;
         }
+        const net::Day& d = *day;
 
         if (i == 0)      snprintf(buf, sizeof(buf), "СЕГОДНЯ");
         else if (i == 1) snprintf(buf, sizeof(buf), "ЗАВТРА");
@@ -363,9 +400,8 @@ void renderForecast(const State& s, const char* updatedAt) {
 
     gfx::hline(MARGIN, RIGHT, FORECAST_RULE);
     gfx::text(font_small, MARGIN, FOOT_Y, "макс / мин · KEY — назад");
-    if (updatedAt && updatedAt[0]) {
-        gfx::textRight(font_small, RIGHT, FOOT_Y, updatedAt);
-    }
+    formatWeatherAge(s, buf, sizeof(buf));
+    gfx::textRight(font_small, RIGHT, FOOT_Y, buf);
 }
 
 void renderBoot(const char* title, const char* subtitle) {
